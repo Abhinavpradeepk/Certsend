@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/material.dart' show FontWeight, TextAlign;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
@@ -19,105 +20,16 @@ class PdfGeneratorService {
     required String certificateId,
   }) async {
     final pdf = pw.Document();
-
-    // A4 Landscape Page Format: 841.89 x 595.27 points
-    const pageFormat = PdfPageFormat.a4;
-    final landscapeFormat = pageFormat.landscape;
-    final pageWidth = landscapeFormat.width;
-    final pageHeight = landscapeFormat.height;
-
-    // Check if custom template image exists
-    final hasImage = project.templatePath != null &&
-        project.templatePath!.isNotEmpty &&
-        File(project.templatePath!).existsSync();
-
-    pw.MemoryImage? templateImage;
-    if (hasImage) {
-      final imageBytes = await File(project.templatePath!).readAsBytes();
-      templateImage = pw.MemoryImage(imageBytes);
-    }
-
+    final templateImage = await _loadTemplateImage(project);
     final starterTemplate = StarterTemplate.getById(project.templateName);
 
     pdf.addPage(
-      pw.Page(
-        pageFormat: landscapeFormat,
-        margin: pw.EdgeInsets.zero,
-        build: (pw.Context context) {
-          return pw.Stack(
-            children: [
-              // 1. Background (Custom Image or Vector Starter Template)
-              if (templateImage != null)
-                pw.Positioned.fill(
-                  child: pw.Image(
-                    templateImage,
-                    fit: pw.BoxFit.contain,
-                  ),
-                )
-              else
-                pw.Positioned.fill(
-                  child: _buildStarterVectorBackground(
-                    starterTemplate,
-                    pageWidth,
-                    pageHeight,
-                  ),
-                ),
-
-              // 2. Text Fields Overlay
-              ...project.fields.map((field) {
-                final textValue = _resolveFieldValue(
-                  field: field,
-                  participant: participant,
-                  certificateId: certificateId,
-                  project: project,
-                );
-
-                final fieldWidth = pageWidth * field.width;
-                final fieldHeight = pageHeight * field.height;
-                final left = (pageWidth * field.x) - (fieldWidth / 2);
-                final top = (pageHeight * field.y) - (fieldHeight / 2);
-
-                final isBold = field.fontWeight == FontWeight.w700 ||
-                    field.fontWeight == FontWeight.w800;
-                final pdfColor = PdfColor.fromInt(field.color);
-
-                pw.TextAlign align;
-                switch (field.alignment) {
-                  case TextAlign.left:
-                    align = pw.TextAlign.left;
-                    break;
-                  case TextAlign.right:
-                    align = pw.TextAlign.right;
-                    break;
-                  case TextAlign.center:
-                  default:
-                    align = pw.TextAlign.center;
-                    break;
-                }
-
-                return pw.Positioned(
-                  left: left.clamp(0.0, pageWidth - fieldWidth),
-                  top: top.clamp(0.0, pageHeight - fieldHeight),
-                  child: pw.SizedBox(
-                    width: fieldWidth,
-                    height: fieldHeight,
-                    child: pw.Center(
-                      child: pw.Text(
-                        textValue,
-                        textAlign: align,
-                        style: pw.TextStyle(
-                          fontSize: field.fontSize * 1.15, // High resolution PDF scale
-                          fontWeight: isBold ? pw.FontWeight.bold : pw.FontWeight.normal,
-                          color: pdfColor,
-                        ),
-                      ),
-                    ),
-                  ),
-                );
-              }),
-            ],
-          );
-        },
+      _buildCertificatePage(
+        project: project,
+        participant: participant,
+        certificateId: certificateId,
+        templateImage: templateImage,
+        starterTemplate: starterTemplate,
       ),
     );
 
@@ -134,6 +46,136 @@ class PdfGeneratorService {
     return destination.path;
   }
 
+  /// Builds a single multi-page PDF document containing all certificates in [entries].
+  Future<Uint8List> generateCombinedPdfBytes({
+    required CertificateProject project,
+    required List<({Participant participant, String certificateId})> entries,
+  }) async {
+    if (entries.isEmpty) {
+      throw StateError('No certificates available to combine.');
+    }
+
+    final pdf = pw.Document();
+    final templateImage = await _loadTemplateImage(project);
+    final starterTemplate = StarterTemplate.getById(project.templateName);
+
+    for (final entry in entries) {
+      pdf.addPage(
+        _buildCertificatePage(
+          project: project,
+          participant: entry.participant,
+          certificateId: entry.certificateId,
+          templateImage: templateImage,
+          starterTemplate: starterTemplate,
+        ),
+      );
+    }
+
+    return pdf.save();
+  }
+
+  Future<pw.MemoryImage?> _loadTemplateImage(CertificateProject project) async {
+    final hasImage = project.templatePath != null &&
+        project.templatePath!.isNotEmpty &&
+        File(project.templatePath!).existsSync();
+    if (!hasImage) return null;
+    final imageBytes = await File(project.templatePath!).readAsBytes();
+    return pw.MemoryImage(imageBytes);
+  }
+
+  pw.Page _buildCertificatePage({
+    required CertificateProject project,
+    required Participant participant,
+    required String certificateId,
+    required pw.MemoryImage? templateImage,
+    required StarterTemplate starterTemplate,
+  }) {
+    // A4 Landscape Page Format: 841.89 x 595.27 points
+    final landscapeFormat = PdfPageFormat.a4.landscape;
+    final pageWidth = landscapeFormat.width;
+    final pageHeight = landscapeFormat.height;
+
+    return pw.Page(
+      pageFormat: landscapeFormat,
+      margin: pw.EdgeInsets.zero,
+      build: (pw.Context context) {
+        return pw.Stack(
+          children: [
+            // 1. Background (Custom Image or Vector Starter Template)
+            if (templateImage != null)
+              pw.Positioned.fill(
+                child: pw.Image(
+                  templateImage,
+                  fit: pw.BoxFit.contain,
+                ),
+              )
+            else
+              pw.Positioned.fill(
+                child: _buildStarterVectorBackground(
+                  starterTemplate,
+                  pageWidth,
+                  pageHeight,
+                ),
+              ),
+
+            // 2. Text Fields Overlay
+            ...project.fields.map((field) {
+              final textValue = _resolveFieldValue(
+                field: field,
+                participant: participant,
+                certificateId: certificateId,
+                project: project,
+              );
+
+              final fieldWidth = pageWidth * field.width;
+              final fieldHeight = pageHeight * field.height;
+              final left = (pageWidth * field.x) - (fieldWidth / 2);
+              final top = (pageHeight * field.y) - (fieldHeight / 2);
+
+              final isBold = field.fontWeight == FontWeight.w700 ||
+                  field.fontWeight == FontWeight.w800;
+              final pdfColor = PdfColor.fromInt(field.color);
+
+              pw.TextAlign align;
+              switch (field.alignment) {
+                case TextAlign.left:
+                  align = pw.TextAlign.left;
+                  break;
+                case TextAlign.right:
+                  align = pw.TextAlign.right;
+                  break;
+                case TextAlign.center:
+                default:
+                  align = pw.TextAlign.center;
+                  break;
+              }
+
+              return pw.Positioned(
+                left: left.clamp(0.0, pageWidth - fieldWidth),
+                top: top.clamp(0.0, pageHeight - fieldHeight),
+                child: pw.SizedBox(
+                  width: fieldWidth,
+                  height: fieldHeight,
+                  child: pw.Center(
+                    child: pw.Text(
+                      textValue,
+                      textAlign: align,
+                      style: pw.TextStyle(
+                        fontSize: field.fontSize * 1.15, // High resolution PDF scale
+                        fontWeight: isBold ? pw.FontWeight.bold : pw.FontWeight.normal,
+                        color: pdfColor,
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }),
+          ],
+        );
+      },
+    );
+  }
+
   String _resolveFieldValue({
     required CertificateField field,
     required Participant participant,
@@ -148,6 +190,8 @@ class PdfGeneratorService {
       return placeholder.replaceAllMapped(tokenRegex, (match) {
         final key = match.group(1)!.toUpperCase();
         if (key == 'CERTIFICATE_ID' || key == 'ID') return certificateId;
+        if (key == 'EMAIL') return participant.email;
+        if (key == 'NAME' && participant.name.isNotEmpty) return participant.name;
         return participant.values[key] ??
             participant.values.entries
                 .firstWhere(
@@ -161,6 +205,8 @@ class PdfGeneratorService {
     // Direct header name match e.g. "NAME", "CLASS", "EVENT"
     final upperKey = placeholder.trim().toUpperCase();
     if (upperKey == 'CERTIFICATE_ID' || upperKey == 'ID') return certificateId;
+    if (upperKey == 'EMAIL' && participant.email.isNotEmpty) return participant.email;
+    if (upperKey == 'NAME' && participant.name.isNotEmpty) return participant.name;
 
     if (participant.values.containsKey(upperKey)) {
       return participant.values[upperKey]!;

@@ -10,11 +10,13 @@ import '../models/certificate_project.dart';
 import '../models/generated_certificate.dart';
 import '../models/participant.dart';
 import '../providers/project_provider.dart';
+import '../services/brevo_email_service.dart';
 import '../services/pdf_download_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/excel_import_dialog.dart';
 import '../widgets/field_property_dialog.dart';
 import '../widgets/template_editor_canvas.dart';
+import 'settings_screen.dart';
 
 class ProjectDetailScreen extends StatefulWidget {
   const ProjectDetailScreen({super.key, required this.project});
@@ -30,7 +32,10 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
   late CertificateProject _project;
   String? _selectedFieldId;
   bool _isGeneratingAll = false;
+  bool _isDownloadingAll = false;
   bool _isSendingAll = false;
+  int _sendProgressCurrent = 0;
+  int _sendProgressTotal = 0;
   final Set<String> _sendingParticipantIds = {};
 
   @override
@@ -98,33 +103,97 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
     }
   }
 
-  Future<void> _editEmailTemplate() async {
-    final subjectController = TextEditingController(
-      text: _project.emailSubject,
+  Future<void> _openEmailSettings() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => const SettingsScreen()),
     );
-    final bodyController = TextEditingController(text: _project.emailBody);
+    if (mounted) setState(() {});
+  }
+
+  void _showConfigureEmailSnackBar(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        action: SnackBarAction(
+          label: 'Settings',
+          onPressed: _openEmailSettings,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _addOrEditParticipant({Participant? participant}) async {
+    final existingValues = participant?.values ?? const <String, String>{};
+    final nameController = TextEditingController(
+      text: existingValues['NAME'] ?? participant?.name ?? '',
+    );
+    final emailController = TextEditingController(
+      text: existingValues['EMAIL'] ?? participant?.email ?? '',
+    );
+    final classController = TextEditingController(text: existingValues['CLASS'] ?? '');
+    final eventController = TextEditingController(
+      text: existingValues['EVENT'] ?? _project.name,
+    );
+    final positionController = TextEditingController(
+      text: existingValues['POSITION'] ?? 'Participant',
+    );
+    final formKey = GlobalKey<FormState>();
+
     final saved = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('Email content'),
+        title: Text(participant == null ? 'Add Participant' : 'Edit Participant'),
         content: SizedBox(
-          width: 480,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: subjectController,
-                decoration: const InputDecoration(labelText: 'Subject'),
-                maxLength: 200,
+          width: 440,
+          child: SingleChildScrollView(
+            child: Form(
+              key: formKey,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextFormField(
+                    controller: nameController,
+                    textCapitalization: TextCapitalization.words,
+                    decoration: const InputDecoration(labelText: 'Full Name *'),
+                    validator: (value) => value == null || value.trim().isEmpty
+                        ? 'Name is required.'
+                        : null,
+                  ),
+                  const SizedBox(height: 10),
+                  TextFormField(
+                    controller: emailController,
+                    keyboardType: TextInputType.emailAddress,
+                    decoration: const InputDecoration(
+                      labelText: 'Email Address *',
+                      hintText: 'participant@example.com',
+                    ),
+                    validator: (value) {
+                      final trimmed = value?.trim() ?? '';
+                      if (trimmed.isEmpty) return 'Email is required for sending.';
+                      if (!BrevoEmailService.isValidEmail(trimmed)) {
+                        return 'Enter a valid email address.';
+                      }
+                      return null;
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                  TextFormField(
+                    controller: classController,
+                    decoration: const InputDecoration(labelText: 'Class / Department'),
+                  ),
+                  const SizedBox(height: 10),
+                  TextFormField(
+                    controller: eventController,
+                    decoration: const InputDecoration(labelText: 'Event'),
+                  ),
+                  const SizedBox(height: 10),
+                  TextFormField(
+                    controller: positionController,
+                    decoration: const InputDecoration(labelText: 'Position / Role'),
+                  ),
+                ],
               ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: bodyController,
-                decoration: const InputDecoration(labelText: 'Message'),
-                minLines: 4,
-                maxLines: 8,
-              ),
-            ],
+            ),
           ),
         ),
         actions: [
@@ -133,7 +202,137 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
+            onPressed: () {
+              if (formKey.currentState!.validate()) {
+                Navigator.pop(dialogContext, true);
+              }
+            },
+            child: Text(participant == null ? 'Add' : 'Save'),
+          ),
+        ],
+      ),
+    );
+
+    if (saved == true && mounted) {
+      final merged = Map<String, String>.from(existingValues)
+        ..['NAME'] = nameController.text.trim()
+        ..['EMAIL'] = emailController.text.trim()
+        ..['CLASS'] = classController.text.trim()
+        ..['EVENT'] = eventController.text.trim()
+        ..['POSITION'] = positionController.text.trim();
+      final provider = context.read<ProjectProvider>();
+      if (participant == null) {
+        await provider.addParticipant(_project.id, merged);
+      } else {
+        await provider.updateParticipant(_project.id, participant.id, merged);
+      }
+      final updated = provider.projects.firstWhere((p) => p.id == _project.id);
+      if (mounted) setState(() => _project = updated);
+    }
+
+    nameController.dispose();
+    emailController.dispose();
+    classController.dispose();
+    eventController.dispose();
+    positionController.dispose();
+  }
+
+  Future<void> _editEmailTemplate() async {
+    final subjectController = TextEditingController(
+      text: _project.emailSubject,
+    );
+    final bodyController = TextEditingController(text: _project.emailBody);
+    final formKey = GlobalKey<FormState>();
+    final availableTokens = <String>{
+      '{{NAME}}',
+      '{{CERTIFICATE_ID}}',
+      '{{PROJECT_NAME}}',
+      for (final participant in _project.participants)
+        for (final key in participant.values.keys) '{{${key.toUpperCase()}}}',
+    }.toList();
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Personalize Email Content'),
+        content: SizedBox(
+          width: 480,
+          child: SingleChildScrollView(
+            child: Form(
+              key: formKey,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextFormField(
+                    controller: subjectController,
+                    decoration: const InputDecoration(labelText: 'Subject *'),
+                    maxLength: 200,
+                    validator: (value) => value == null || value.trim().isEmpty
+                        ? 'Enter an email subject.'
+                        : null,
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    controller: bodyController,
+                    decoration: const InputDecoration(labelText: 'Message'),
+                    minLines: 4,
+                    maxLines: 8,
+                  ),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Tap a token to insert into message:',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: AppTheme.muted,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: availableTokens.map((token) {
+                      return ActionChip(
+                        label: Text(token, style: const TextStyle(fontSize: 11)),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () {
+                          final current = bodyController.text;
+                          final selection = bodyController.selection;
+                          final insertAt = selection.isValid
+                              ? selection.start
+                              : current.length;
+                          final updatedText = current.replaceRange(
+                            insertAt,
+                            selection.isValid ? selection.end : current.length,
+                            token,
+                          );
+                          bodyController.value = TextEditingValue(
+                            text: updatedText,
+                            selection: TextSelection.collapsed(
+                              offset: insertAt + token.length,
+                            ),
+                          );
+                        },
+                      );
+                    }).toList(),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (formKey.currentState!.validate()) {
+                Navigator.pop(dialogContext, true);
+              }
+            },
             child: const Text('Save'),
           ),
         ],
@@ -176,10 +375,13 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
           content: Text(
             sent
                 ? 'Certificate emailed to ${participant.email}.'
-                : 'Email failed: ${certificate.emailFailureReason ?? 'Check the email service setup.'}',
+                : 'Email failed: ${certificate.emailFailureReason ?? 'Check your email settings.'}',
           ),
         ),
       );
+    } on EmailConfigurationException catch (error) {
+      if (!mounted) return;
+      _showConfigureEmailSnackBar(error.message);
     } catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
@@ -191,29 +393,43 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
     }
   }
 
-  Future<void> _sendAllCertificateEmails() async {
-    setState(() => _isSendingAll = true);
+  Future<void> _sendAllCertificateEmails({bool onlyUnsent = true}) async {
+    setState(() {
+      _isSendingAll = true;
+      _sendProgressCurrent = 0;
+      _sendProgressTotal = 0;
+    });
     try {
       final provider = context.read<ProjectProvider>();
-      final sentCount = await provider.sendAllCertificates(_project.id);
+      final result = await provider.sendAllCertificates(
+        _project.id,
+        onlyUnsent: onlyUnsent,
+        onProgress: (current, total, _) {
+          if (!mounted) return;
+          setState(() {
+            _sendProgressCurrent = current;
+            _sendProgressTotal = total;
+          });
+        },
+      );
       final updated = provider.projects.firstWhere(
         (item) => item.id == _project.id,
       );
-      final availableCount = updated.certificates
-          .where(
-            (item) =>
-                item.filePath != null && File(item.filePath!).existsSync(),
-          )
-          .length;
       if (mounted) setState(() => _project = updated);
       if (mounted) {
+        final parts = <String>[
+          'Emailed ${result.sent} of ${result.attempted} certificate(s)',
+          if (result.failed > 0) '${result.failed} failed',
+          if (result.skippedAlreadySent > 0)
+            '${result.skippedAlreadySent} already sent',
+        ];
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Emailed $sentCount of $availableCount generated certificate(s).',
-            ),
-          ),
+          SnackBar(content: Text('${parts.join(' · ')}.')),
         );
+      }
+    } on EmailConfigurationException catch (error) {
+      if (mounted) {
+        _showConfigureEmailSnackBar(error.message);
       }
     } catch (error) {
       if (mounted) {
@@ -222,7 +438,13 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
         ).showSnackBar(SnackBar(content: Text('Email batch failed: $error')));
       }
     } finally {
-      if (mounted) setState(() => _isSendingAll = false);
+      if (mounted) {
+        setState(() {
+          _isSendingAll = false;
+          _sendProgressCurrent = 0;
+          _sendProgressTotal = 0;
+        });
+      }
     }
   }
 
@@ -251,7 +473,49 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
     }
   }
 
-  Future<void> _downloadSinglePdf(String filePath, String fileName) async {
+  List<CertificateExportItem> _buildExportItems() {
+    final items = <CertificateExportItem>[];
+    for (final participant in _project.participants) {
+      final cert = _project.certificates
+          .where((c) => c.participantId == participant.id)
+          .firstOrNull;
+      if (cert != null &&
+          cert.filePath != null &&
+          File(cert.filePath!).existsSync()) {
+        items.add(
+          CertificateExportItem(
+            filePath: cert.filePath!,
+            fileName: PdfDownloadService.buildCertificateFileName(
+              certificateId: cert.certificateId,
+              participantName: participant.name,
+              fallbackPrefix: _project.certificatePrefix,
+            ),
+          ),
+        );
+      }
+    }
+    return items;
+  }
+
+  Future<void> _saveSinglePdfToFile(String filePath, String fileName) async {
+    try {
+      final savedPath = await PdfDownloadService.saveSinglePdfToFile(
+        filePath: filePath,
+        fileName: fileName,
+      );
+      if (savedPath != null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Saved PDF to $savedPath')),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Save failed: $e')));
+    }
+  }
+
+  Future<void> _shareSinglePdf(String filePath, String fileName) async {
     try {
       await PdfDownloadService.shareOrSavePdf(
         filePath: filePath,
@@ -260,17 +524,13 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('Download failed: $e')));
+          .showSnackBar(SnackBar(content: Text('Share failed: $e')));
     }
   }
 
   Future<void> _downloadAllPdfs() async {
-    final generatedPaths = _project.certificates
-        .where((c) => c.filePath != null && File(c.filePath!).existsSync())
-        .map((c) => c.filePath!)
-        .toList();
-
-    if (generatedPaths.isEmpty) {
+    final items = _buildExportItems();
+    if (items.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
@@ -281,22 +541,160 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
       return;
     }
 
-    try {
-      final count = await PdfDownloadService.batchExportPdfs(
-        pdfPaths: generatedPaths,
-      );
-
-      if (count > 0 && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Successfully exported $count certificate PDF(s)!'),
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 38,
+                  height: 4,
+                  margin: const EdgeInsets.only(bottom: 14),
+                  decoration: BoxDecoration(
+                    color: Colors.grey.shade300,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              Text(
+                'Download All (${items.length} Certificates)',
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w800,
+                  color: AppTheme.ink,
+                ),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Choose how you want to save all generated certificates:',
+                style: TextStyle(fontSize: 13, color: AppTheme.muted),
+              ),
+              const SizedBox(height: 14),
+              ListTile(
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  side: const BorderSide(color: Color(0xFFE4EBE9)),
+                ),
+                leading: const CircleAvatar(
+                  backgroundColor: Color(0xFFE6F2F0),
+                  child: Icon(Icons.picture_as_pdf_rounded, color: AppTheme.teal),
+                ),
+                title: const Text(
+                  'Save All in One PDF File (.pdf)',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: Text(
+                  'Combines all ${items.length} certificates into a single multi-page PDF file',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                onTap: () => Navigator.of(sheetContext).pop('combined_pdf'),
+              ),
+              const SizedBox(height: 10),
+              ListTile(
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  side: const BorderSide(color: Color(0xFFE4EBE9)),
+                ),
+                leading: const CircleAvatar(
+                  backgroundColor: Color(0xFFE8F1F8),
+                  child: Icon(Icons.folder_zip_outlined, color: AppTheme.ocean),
+                ),
+                title: const Text(
+                  'Save All in One ZIP File (.zip)',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: Text(
+                  'Packages all ${items.length} individual PDFs into one .zip file',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                onTap: () => Navigator.of(sheetContext).pop('zip'),
+              ),
+              const SizedBox(height: 10),
+              ListTile(
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  side: const BorderSide(color: Color(0xFFE4EBE9)),
+                ),
+                leading: const CircleAvatar(
+                  backgroundColor: Color(0xFFF3F5F6),
+                  child: Icon(Icons.drive_file_move_outlined, color: AppTheme.ink),
+                ),
+                title: const Text(
+                  'Save Individual PDFs to Folder',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: const Text(
+                  'Copies each certificate as a separate PDF file into a chosen folder',
+                  style: TextStyle(fontSize: 12),
+                ),
+                onTap: () => Navigator.of(sheetContext).pop('folder'),
+              ),
+            ],
           ),
+        ),
+      ),
+    );
+
+    if (choice == null || !mounted) return;
+
+    setState(() => _isDownloadingAll = true);
+    try {
+      final safeProjectName = PdfDownloadService.sanitizeFileName(_project.name);
+      if (choice == 'combined_pdf') {
+        final provider = context.read<ProjectProvider>();
+        final combinedBytes = await provider.generateCombinedPdfBytes(_project.id);
+        final savedLocation = await PdfDownloadService.saveAllAsCombinedPdfFile(
+          pdfBytes: combinedBytes,
+          fileName: '${safeProjectName}_all_certificates.pdf',
         );
+        if (savedLocation != null && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                'Saved all ${items.length} certificates to $savedLocation',
+              ),
+            ),
+          );
+        }
+      } else if (choice == 'zip') {
+        final result = await PdfDownloadService.saveAllAsZipFile(
+          items: items,
+          archiveFileName: '${safeProjectName}_certificates.zip',
+        );
+        if (result != null && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                'Saved ${result.fileCount} certificate(s) to ${result.savedLocation}',
+              ),
+            ),
+          );
+        }
+      } else if (choice == 'folder') {
+        final count = await PdfDownloadService.saveAllToFolder(items: items);
+        if (count > 0 && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Successfully exported $count certificate PDF(s)!'),
+            ),
+          );
+        }
       }
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('Export error: $e')));
+    } finally {
+      if (mounted) setState(() => _isDownloadingAll = false);
     }
   }
 
@@ -642,10 +1040,20 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
                 color: AppTheme.ink,
               ),
             ),
-            FilledButton.icon(
-              onPressed: _importExcelSheet,
-              icon: const Icon(Icons.table_chart_outlined, size: 18),
-              label: const Text('Import Excel Sheet'),
+            Row(
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () => _addOrEditParticipant(),
+                  icon: const Icon(Icons.person_add_outlined, size: 18),
+                  label: const Text('Add'),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  onPressed: _importExcelSheet,
+                  icon: const Icon(Icons.table_chart_outlined, size: 18),
+                  label: const Text('Import Excel'),
+                ),
+              ],
             ),
           ],
         ),
@@ -757,6 +1165,33 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
                           ),
                     ],
                   ),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        icon: const Icon(Icons.edit_outlined, size: 20),
+                        tooltip: 'Edit participant',
+                        onPressed: () => _addOrEditParticipant(participant: p),
+                      ),
+                      IconButton(
+                        icon: const Icon(
+                          Icons.delete_outline,
+                          size: 20,
+                          color: Color(0xFFB5443B),
+                        ),
+                        tooltip: 'Remove participant',
+                        onPressed: () async {
+                          final provider = context.read<ProjectProvider>();
+                          await provider.removeParticipant(_project.id, p.id);
+                          final updated = provider.projects.firstWhere(
+                            (item) => item.id == _project.id,
+                          );
+                          if (mounted) setState(() => _project = updated);
+                        },
+                      ),
+                    ],
+                  ),
+                  onTap: () => _addOrEditParticipant(participant: p),
                 ),
               );
             }).toList(),
@@ -767,40 +1202,108 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
 
   // TAB 3: Individual PDF Certificate Generation & Downloads
   Widget _buildPdfsTab() {
-    final generatedCount = _project.certificates
+    final emailSettings = context.watch<ProjectProvider>().emailSettings;
+    final generatedCerts = _project.certificates
         .where((c) => c.filePath != null && File(c.filePath!).existsSync())
+        .toList();
+    final generatedCount = generatedCerts.length;
+    final unsentCount = generatedCerts
+        .where((c) => c.emailStatus != DeliveryStatus.sent)
         .length;
 
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+        if (!emailSettings.isConfigured) ...[
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFFF8E7),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFFE7C770)),
+            ),
+            child: Row(
               children: [
-                const Text(
-                  'Generate & Download PDFs',
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w800,
-                    color: AppTheme.ink,
+                const Icon(Icons.mail_lock_outlined, color: Color(0xFF8A6500)),
+                const SizedBox(width: 10),
+                const Expanded(
+                  child: Text(
+                    'Set up your Brevo API key or Node email gateway to email PDFs individually.',
+                    style: TextStyle(fontSize: 12, color: AppTheme.ink),
                   ),
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  '$generatedCount of ${_project.participants.length} certificate PDF(s) ready',
-                  style: const TextStyle(color: AppTheme.muted, fontSize: 12),
+                TextButton(
+                  onPressed: _openEmailSettings,
+                  child: const Text('Configure'),
                 ),
               ],
             ),
-            if (generatedCount > 0)
-              OutlinedButton.icon(
-                onPressed: _downloadAllPdfs,
-                icon: const Icon(Icons.folder_zip_outlined, size: 18),
-                label: const Text('Download All PDFs'),
+          ),
+          const SizedBox(height: 16),
+        ] else ...[
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: const Color(0xFFE6F2F0),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.mark_email_read_outlined, size: 18, color: AppTheme.teal),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Email ready: ${emailSettings.summaryLabel}',
+                    style: const TextStyle(fontSize: 12, color: AppTheme.ink, fontWeight: FontWeight.w600),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                TextButton(
+                  onPressed: _openEmailSettings,
+                  child: const Text('Change'),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+        ],
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Generate & Download PDFs',
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w800,
+                      color: AppTheme.ink,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '$generatedCount of ${_project.participants.length} certificate PDF(s) ready',
+                    style: const TextStyle(color: AppTheme.muted, fontSize: 12),
+                  ),
+                ],
               ),
+            ),
+            if (_project.participants.isNotEmpty) ...[
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: _isDownloadingAll ? null : _downloadAllPdfs,
+                icon: _isDownloadingAll
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.download_for_offline_outlined, size: 18),
+                label: Text(_isDownloadingAll ? 'Saving...' : 'Download All'),
+              ),
+            ],
           ],
         ),
         const SizedBox(height: 14),
@@ -838,7 +1341,7 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
         FilledButton.icon(
           onPressed: generatedCount == 0 || _isSendingAll
               ? null
-              : _sendAllCertificateEmails,
+              : () => _sendAllCertificateEmails(onlyUnsent: unsentCount > 0),
           icon: _isSendingAll
               ? const SizedBox(
                   width: 18,
@@ -851,8 +1354,12 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
               : const Icon(Icons.send_outlined),
           label: Text(
             _isSendingAll
-                ? 'Sending certificates...'
-                : 'Send individually to all (${_project.sentCount}/$generatedCount sent)',
+                ? (_sendProgressTotal > 0
+                    ? 'Sending $_sendProgressCurrent of $_sendProgressTotal...'
+                    : 'Sending certificates...')
+                : unsentCount > 0
+                ? 'Send individually to remaining ($unsentCount of $generatedCount)'
+                : 'Resend individually to all ($generatedCount sent)',
           ),
         ),
         const SizedBox(height: 20),
@@ -892,11 +1399,9 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
         else
           Column(
             children: _project.participants.map((p) {
-              final name =
-                  p.values['NAME'] ??
-                  p.values['Name'] ??
-                  p.values.values.firstOrNull ??
-                  'Participant';
+              final name = p.name.isNotEmpty
+                  ? p.name
+                  : (p.values.values.firstOrNull ?? 'Participant');
               final className = p.values['CLASS'] ?? p.values['Class'] ?? '';
 
               final certRecord = _project.certificates.firstWhere(
@@ -910,8 +1415,11 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
               final hasPdf =
                   certRecord.filePath != null &&
                   File(certRecord.filePath!).existsSync();
-              final fileName =
-                  '${_project.certificatePrefix}_${name.replaceAll(RegExp(r'[^A-Za-z0-9]'), '_')}.pdf';
+              final fileName = PdfDownloadService.buildCertificateFileName(
+                certificateId: certRecord.certificateId,
+                participantName: name,
+                fallbackPrefix: _project.certificatePrefix,
+              );
 
               return Card(
                 margin: const EdgeInsets.only(bottom: 10),
@@ -1014,7 +1522,7 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
                                       ? const Color(0xFFB5443B)
                                       : AppTheme.muted,
                                 ),
-                                maxLines: 1,
+                                maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                               ),
                           ],
@@ -1042,27 +1550,57 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen>
                                     strokeWidth: 2,
                                   ),
                                 )
-                              : const Icon(
-                                  Icons.send_outlined,
+                              : Icon(
+                                  certRecord.emailStatus == DeliveryStatus.sent
+                                      ? Icons.mark_email_read_outlined
+                                      : Icons.send_outlined,
                                   color: AppTheme.teal,
                                 ),
-                          tooltip: 'Email certificate individually',
+                          tooltip: certRecord.emailStatus == DeliveryStatus.sent
+                              ? 'Resend certificate individually'
+                              : 'Email certificate individually',
                           onPressed:
                               _isSendingAll ||
                                   _sendingParticipantIds.contains(p.id)
                               ? null
                               : () => _sendCertificateEmail(p),
                         ),
-                        IconButton(
+                        PopupMenuButton<String>(
                           icon: const Icon(
                             Icons.download_rounded,
                             color: AppTheme.ocean,
                           ),
-                          tooltip: 'Download PDF',
-                          onPressed: () => _downloadSinglePdf(
-                            certRecord.filePath!,
-                            fileName,
-                          ),
+                          tooltip: 'Download / Save PDF',
+                          onSelected: (action) {
+                            if (action == 'save_file') {
+                              _saveSinglePdfToFile(
+                                certRecord.filePath!,
+                                fileName,
+                              );
+                            } else if (action == 'share') {
+                              _shareSinglePdf(certRecord.filePath!, fileName);
+                            }
+                          },
+                          itemBuilder: (_) => const [
+                            PopupMenuItem(
+                              value: 'save_file',
+                              child: ListTile(
+                                dense: true,
+                                contentPadding: EdgeInsets.zero,
+                                leading: Icon(Icons.save_alt_rounded),
+                                title: Text('Save to File (.pdf)'),
+                              ),
+                            ),
+                            PopupMenuItem(
+                              value: 'share',
+                              child: ListTile(
+                                dense: true,
+                                contentPadding: EdgeInsets.zero,
+                                leading: Icon(Icons.share_outlined),
+                                title: Text('Share PDF'),
+                              ),
+                            ),
+                          ],
                         ),
                         IconButton(
                           icon: const Icon(

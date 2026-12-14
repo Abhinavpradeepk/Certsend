@@ -36,6 +36,10 @@ class _CreateProjectScreenState extends State<CreateProjectScreen> {
   @override
   void initState() {
     super.initState();
+    final defaultPrefix = context.read<ProjectProvider>().emailSettings.defaultPrefix;
+    if (defaultPrefix.trim().isNotEmpty) {
+      _prefixController.text = defaultPrefix.trim().toUpperCase();
+    }
     // Default initial text fields when creating a project
     _fields = [
       CertificateField(

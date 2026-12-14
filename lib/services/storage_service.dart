@@ -5,10 +5,12 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/certificate_project.dart';
+import '../models/email_settings.dart';
 
 class StorageService {
   StorageService(this._preferences, {this._documentsDirectory});
   static const _projectsKey = 'certisend.projects';
+  static const _emailSettingsKey = 'certisend.email_settings';
   final SharedPreferences _preferences;
   final Directory? _documentsDirectory;
 
@@ -22,6 +24,20 @@ class StorageService {
   Future<void> saveProjects(List<CertificateProject> projects) async {
     final encoded = jsonEncode(projects.map((project) => project.toJson()).toList());
     if (!await _preferences.setString(_projectsKey, encoded)) throw const FileSystemException('Unable to save project data.');
+  }
+
+  Future<EmailSettings> loadEmailSettings() async {
+    final encoded = _preferences.getString(_emailSettingsKey);
+    if (encoded == null || encoded.isEmpty) return const EmailSettings();
+    final decoded = jsonDecode(encoded) as Map<String, dynamic>;
+    return EmailSettings.fromJson(decoded);
+  }
+
+  Future<void> saveEmailSettings(EmailSettings settings) async {
+    final encoded = jsonEncode(settings.toJson());
+    if (!await _preferences.setString(_emailSettingsKey, encoded)) {
+      throw const FileSystemException('Unable to save email settings.');
+    }
   }
 
   Future<Directory> get documentsDirectory async => _documentsDirectory ?? await getApplicationDocumentsDirectory();
